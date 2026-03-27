@@ -87,8 +87,7 @@ fn load_custom_image(path: &str) -> Vec<f32> {
 fn parse_device(device: &str) -> anyhow::Result<DeviceKind> {
     match device {
         "cuda" => Ok(DeviceKind::Cuda),
-        "cpu" => Ok(DeviceKind::Cpu),
-        other => anyhow::bail!("unsupported device '{other}', use 'cuda' or 'cpu'"),
+        other => anyhow::bail!("unsupported device '{other}', this build only supports 'cuda'"),
     }
 }
 
@@ -96,7 +95,6 @@ impl fmt::Display for DeviceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DeviceKind::Cuda => write!(f, "cuda"),
-            DeviceKind::Cpu => write!(f, "cpu"),
         }
     }
 }

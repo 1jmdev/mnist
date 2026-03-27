@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
-burn = { version = "0.20", features = ["train", "cuda", "ndarray"] }
+burn = { version = "0.20", default-features = false, features = ["std", "train", "cuda"] }
 clap = { version = "4.6", features = ["derive"] }
 rand = "0.10"
 image = "0.25"
@@ -14,5 +14,6 @@ indicatif = "0.18"
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = false
+codegen-units = 16
+incremental = true

@@ -1,7 +1,7 @@
 use crate::mnist::Dataset;
 use crate::nn::{Network, INPUT_DIM};
 use anyhow::{bail, Result};
-use burn::backend::{Autodiff, Cuda, NdArray};
+use burn::backend::{Autodiff, Cuda};
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::module::{AutodiffModule, Module};
 use burn::optim::{AdamConfig, GradientsParams, Optimizer};
@@ -16,13 +16,10 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub enum DeviceKind {
     Cuda,
-    Cpu,
 }
 
 type CudaBackend = Cuda<f32, i32>;
 type CudaAutodiffBackend = Autodiff<CudaBackend>;
-type CpuBackend = NdArray<f32>;
-type CpuAutodiffBackend = Autodiff<CpuBackend>;
 
 pub fn train(
     dataset: &Dataset,
@@ -33,33 +30,21 @@ pub fn train(
     save: &str,
     device: DeviceKind,
 ) -> Result<()> {
-    match device {
-        DeviceKind::Cuda => train_impl::<CudaAutodiffBackend>(
-            dataset,
-            val,
-            epochs,
-            batch_size,
-            lr,
-            save,
-            &Default::default(),
-        ),
-        DeviceKind::Cpu => train_impl::<CpuAutodiffBackend>(
-            dataset,
-            val,
-            epochs,
-            batch_size,
-            lr,
-            save,
-            &Default::default(),
-        ),
-    }
+    let _ = device;
+    train_impl::<CudaAutodiffBackend>(
+        dataset,
+        val,
+        epochs,
+        batch_size,
+        lr,
+        save,
+        &Default::default(),
+    )
 }
 
 pub fn evaluate(model_path: &str, dataset: &Dataset, device: DeviceKind) -> Result<f32> {
-    match device {
-        DeviceKind::Cuda => evaluate_impl::<CudaBackend>(model_path, dataset, &Default::default()),
-        DeviceKind::Cpu => evaluate_impl::<CpuBackend>(model_path, dataset, &Default::default()),
-    }
+    let _ = device;
+    evaluate_impl::<CudaBackend>(model_path, dataset, &Default::default())
 }
 
 pub fn infer(model_path: &str, pixels: &[f32], device: DeviceKind) -> Result<Vec<f32>> {
@@ -67,17 +52,13 @@ pub fn infer(model_path: &str, pixels: &[f32], device: DeviceKind) -> Result<Vec
         bail!("expected {INPUT_DIM} pixels, got {}", pixels.len());
     }
 
-    match device {
-        DeviceKind::Cuda => infer_impl::<CudaBackend>(model_path, pixels, &Default::default()),
-        DeviceKind::Cpu => infer_impl::<CpuBackend>(model_path, pixels, &Default::default()),
-    }
+    let _ = device;
+    infer_impl::<CudaBackend>(model_path, pixels, &Default::default())
 }
 
 pub fn bench(model_path: &str, samples: usize, device: DeviceKind) -> Result<f64> {
-    match device {
-        DeviceKind::Cuda => bench_impl::<CudaBackend>(model_path, samples, &Default::default()),
-        DeviceKind::Cpu => bench_impl::<CpuBackend>(model_path, samples, &Default::default()),
-    }
+    let _ = device;
+    bench_impl::<CudaBackend>(model_path, samples, &Default::default())
 }
 
 fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
