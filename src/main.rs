@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod mnist;
 mod nn;
 mod train;
@@ -5,8 +7,9 @@ mod train;
 use clap::{Parser, Subcommand};
 use image::imageops;
 use image::imageops::FilterType;
-use nn::Network;
+use std::fmt;
 use std::time::Instant;
+use train::DeviceKind;
 
 #[derive(Parser)]
 #[command(name = "fastlm", about = "Fast LM training in Rust")]
@@ -32,28 +35,36 @@ enum Cmd {
         batch: usize,
         #[arg(long, default_value_t = 0.001)]
         lr: f32,
-        #[arg(long, default_value = "model.json")]
+        #[arg(long, default_value = "model")]
         save: String,
+        #[arg(long, default_value = "cuda")]
+        device: String,
     },
     Infer {
-        #[arg(long, default_value = "model.json")]
+        #[arg(long, default_value = "model")]
         model: String,
         #[arg(long)]
         image: String,
+        #[arg(long, default_value = "cuda")]
+        device: String,
     },
     Eval {
-        #[arg(long, default_value = "model.json")]
+        #[arg(long, default_value = "model")]
         model: String,
         #[arg(long, default_value = "data/t10k-images-idx3-ubyte")]
         images: String,
         #[arg(long, default_value = "data/t10k-labels-idx1-ubyte")]
         labels: String,
+        #[arg(long, default_value = "cuda")]
+        device: String,
     },
     Bench {
-        #[arg(long, default_value = "model.json")]
+        #[arg(long, default_value = "model")]
         model: String,
         #[arg(long, default_value_t = 10000)]
         samples: usize,
+        #[arg(long, default_value = "cuda")]
+        device: String,
     },
 }
 
@@ -73,7 +84,24 @@ fn load_custom_image(path: &str) -> Vec<f32> {
         .collect()
 }
 
-fn main() {
+fn parse_device(device: &str) -> anyhow::Result<DeviceKind> {
+    match device {
+        "cuda" => Ok(DeviceKind::Cuda),
+        "cpu" => Ok(DeviceKind::Cpu),
+        other => anyhow::bail!("unsupported device '{other}', use 'cuda' or 'cpu'"),
+    }
+}
+
+impl fmt::Display for DeviceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceKind::Cuda => write!(f, "cuda"),
+            DeviceKind::Cpu => write!(f, "cpu"),
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -86,7 +114,9 @@ fn main() {
             batch,
             lr,
             save,
+            device,
         } => {
+            let device = parse_device(&device)?;
             println!("Loading MNIST...");
             let train_data = mnist::load(&images, &labels);
             let val_data = mnist::load(&val_images, &val_labels);
@@ -95,21 +125,25 @@ fn main() {
                 train_data.images.len(),
                 val_data.images.len()
             );
-
-            let mut net = Network::new(&[784, 512, 256, 128, 10]);
+            println!("Device: {device}");
+            if matches!(device, DeviceKind::Cuda) {
+                println!("CUDA warmup: the first batch can pause while kernels compile.");
+            }
 
             let start = Instant::now();
-            train::train(&mut net, &train_data, &val_data, epochs, batch, lr);
+            train::train(&train_data, &val_data, epochs, batch, lr, &save, device)?;
             println!("Total training time: {:.2}s", start.elapsed().as_secs_f32());
-
-            net.save(&save).expect("Failed to save model");
             println!("Model saved to {save}");
         }
 
-        Cmd::Infer { model, image } => {
-            let net = Network::load(&model).expect("Failed to load model");
+        Cmd::Infer {
+            model,
+            image,
+            device,
+        } => {
+            let device = parse_device(&device)?;
             let pixels = load_custom_image(&image);
-            let out = net.forward(&pixels);
+            let out = train::infer(&model, &pixels, device)?;
             let pred = out
                 .iter()
                 .enumerate()
@@ -130,11 +164,12 @@ fn main() {
             model,
             images,
             labels,
+            device,
         } => {
-            let net = Network::load(&model).expect("Failed to load model");
+            let device = parse_device(&device)?;
             let dataset = mnist::load(&images, &labels);
             let start = Instant::now();
-            let acc = train::evaluate(&net, &dataset);
+            let acc = train::evaluate(&model, &dataset, device)?;
             println!(
                 "Accuracy: {:.2}% on {} samples in {:.1}ms",
                 acc * 100.0,
@@ -143,19 +178,20 @@ fn main() {
             );
         }
 
-        Cmd::Bench { model, samples } => {
-            let net = Network::load(&model).expect("Failed to load model");
-            let input: Vec<f32> = (0..samples * 784)
-                .map(|_| rand::random::<f32>())
-                .collect();
-            let start = Instant::now();
-            let _ = net.forward(&input);
-            let elapsed = start.elapsed();
+        Cmd::Bench {
+            model,
+            samples,
+            device,
+        } => {
+            let device = parse_device(&device)?;
+            let elapsed = train::bench(&model, samples, device)?;
             println!(
                 "{samples} inferences in {:.2}ms → {:.0} samples/sec",
-                elapsed.as_secs_f64() * 1000.0,
-                samples as f64 / elapsed.as_secs_f64()
+                elapsed * 1000.0,
+                samples as f64 / elapsed
             );
         }
     }
+
+    Ok(())
 }
