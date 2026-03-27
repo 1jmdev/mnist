@@ -1,6 +1,20 @@
 [package]
-name = "dev"
+name = "fastlm"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+rand = "0.10"
+rand_distr = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = "0.25"
+byteorder = "1"
+indicatif = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
