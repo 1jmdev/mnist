@@ -90,6 +90,8 @@ fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
     device: &B::Device,
 ) -> Result<()> {
     let n = dataset.images.len();
+    let train_data = dataset_to_device::<B>(dataset, device);
+    let val_data = dataset_to_device::<B::InnerBackend>(val, device);
     let mut model = Network::<B>::new(device);
     let mut optim = AdamConfig::new().init();
 
@@ -97,6 +99,23 @@ fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
         "{spinner:.green} [{elapsed}] {bar:40.cyan/blue} {pos}/{len} {msg}",
     )
     .unwrap();
+
+    let warmup_start = Instant::now();
+    let warmup_size = n.min(batch_size.max(32));
+    let warmup_indices: Vec<i32> = (0..warmup_size as i32).collect();
+    let warmup_idx = Tensor::<B, 1, Int>::from_data(TensorData::new(warmup_indices, [warmup_size]), device);
+    let warmup_images = train_data.images.clone().select(0, warmup_idx.clone());
+    let warmup_labels = train_data.labels.clone().select(0, warmup_idx);
+    let warmup_loss = CrossEntropyLossConfig::new()
+        .init(device)
+        .forward(model.forward(warmup_images), warmup_labels);
+    let warmup_grads = warmup_loss.backward();
+    let warmup_grads = GradientsParams::from_grads(warmup_grads, &model);
+    model = optim.step(lr as f64, model, warmup_grads);
+    println!(
+        "Warmup complete in {:.2}s",
+        warmup_start.elapsed().as_secs_f32()
+    );
 
     for epoch in 0..epochs {
         let start = Instant::now();
@@ -115,10 +134,16 @@ fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
 
         for chunk in indices.chunks(batch_size) {
             if batches == 0 {
-                bar.set_message("running first batch (CUDA may compile kernels here)");
+                bar.set_message("running first batch");
             }
 
-            let (images, labels) = batch_tensors::<B>(dataset, chunk, device);
+            let batch_indices: Vec<i32> = chunk.iter().map(|&idx| idx as i32).collect();
+            let batch_idx = Tensor::<B, 1, Int>::from_data(
+                TensorData::new(batch_indices, [chunk.len()]),
+                device,
+            );
+            let images = train_data.images.clone().select(0, batch_idx.clone());
+            let labels = train_data.labels.clone().select(0, batch_idx);
             let logits = model.forward(images);
             let loss = CrossEntropyLossConfig::new()
                 .init(device)
@@ -138,7 +163,7 @@ fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
         bar.finish_and_clear();
         println!("epoch {:>3}/{} | running validation...", epoch + 1, epochs);
 
-        let acc = evaluate_model::<B::InnerBackend>(&model.valid(), val, device);
+        let acc = evaluate_model::<B::InnerBackend>(&model.valid(), &val_data);
         let elapsed = start.elapsed().as_millis();
         println!(
             "epoch {:>3}/{} | loss {:.4} | val acc {:.2}% | {:.0}ms",
@@ -159,7 +184,8 @@ fn train_impl<B: burn::tensor::backend::AutodiffBackend>(
 
 fn evaluate_impl<B: Backend>(model_path: &str, dataset: &Dataset, device: &B::Device) -> Result<f32> {
     let model = load_model::<B>(model_path, device)?;
-    Ok(evaluate_model::<B>(&model, dataset, device))
+    let dataset = dataset_to_device::<B>(dataset, device);
+    Ok(evaluate_model::<B>(&model, &dataset))
 }
 
 fn infer_impl<B: Backend>(model_path: &str, pixels: &[f32], device: &B::Device) -> Result<Vec<f32>> {
@@ -179,15 +205,15 @@ fn bench_impl<B: Backend>(model_path: &str, samples: usize, device: &B::Device) 
     Ok(start.elapsed().as_secs_f64())
 }
 
-fn evaluate_model<B: Backend>(model: &Network<B>, dataset: &Dataset, device: &B::Device) -> f32 {
-    let n = dataset.images.len();
+fn evaluate_model<B: Backend>(model: &Network<B>, dataset: &DeviceDataset<B>) -> f32 {
+    let n = dataset.len;
     let batch_size = 512;
     let mut correct = 0usize;
 
     for start in (0..n).step_by(batch_size) {
         let end = (start + batch_size).min(n);
-        let indices: Vec<usize> = (start..end).collect();
-        let (images, labels) = batch_tensors_backend::<B>(dataset, &indices, device);
+        let images = dataset.images.clone().slice([start..end]);
+        let labels = dataset.labels.clone().slice([start..end]);
         let preds = model.forward(images).argmax(1);
         let pred_values = preds.into_data().to_vec::<i32>().unwrap();
         let label_values = labels.into_data().to_vec::<i32>().unwrap();
@@ -212,36 +238,32 @@ fn load_model<B: Backend>(model_path: &str, device: &B::Device) -> Result<Networ
         .map_err(anyhow::Error::from)
 }
 
-fn batch_tensors<B: burn::tensor::backend::AutodiffBackend>(
-    dataset: &Dataset,
-    indices: &[usize],
-    device: &B::Device,
-) -> (Tensor<B, 2>, Tensor<B, 1, Int>) {
-    let images: Vec<f32> = indices
-        .iter()
-        .flat_map(|&idx| dataset.images[idx].iter().copied())
-        .collect();
-    let labels: Vec<i32> = indices.iter().map(|&idx| dataset.labels[idx] as i32).collect();
-
-    (
-        Tensor::<B, 2>::from_data(TensorData::new(images, [indices.len(), INPUT_DIM]), device),
-        Tensor::<B, 1, Int>::from_data(TensorData::new(labels, [indices.len()]), device),
-    )
+struct DeviceDataset<B: Backend> {
+    images: Tensor<B, 2>,
+    labels: Tensor<B, 1, Int>,
+    len: usize,
 }
 
-fn batch_tensors_backend<B: Backend>(
+fn dataset_to_device<B: Backend>(
     dataset: &Dataset,
-    indices: &[usize],
     device: &B::Device,
-) -> (Tensor<B, 2>, Tensor<B, 1, Int>) {
-    let images: Vec<f32> = indices
+) -> DeviceDataset<B> {
+    let images: Vec<f32> = dataset
+        .images
         .iter()
-        .flat_map(|&idx| dataset.images[idx].iter().copied())
+        .flat_map(|image| image.iter().copied())
         .collect();
-    let labels: Vec<i32> = indices.iter().map(|&idx| dataset.labels[idx] as i32).collect();
+    let labels: Vec<i32> = dataset.labels.iter().map(|&label| label as i32).collect();
 
-    (
-        Tensor::<B, 2>::from_data(TensorData::new(images, [indices.len(), INPUT_DIM]), device),
-        Tensor::<B, 1, Int>::from_data(TensorData::new(labels, [indices.len()]), device),
-    )
+    DeviceDataset {
+        images: Tensor::<B, 2>::from_data(
+            TensorData::new(images, [dataset.images.len(), INPUT_DIM]),
+            device,
+        ),
+        labels: Tensor::<B, 1, Int>::from_data(
+            TensorData::new(labels, [dataset.labels.len()]),
+            device,
+        ),
+        len: dataset.images.len(),
+    }
 }
